@@ -1,0 +1,92 @@
+#!/bin/bash
+# egpu-safe-eject — Run this BEFORE pulling the Thunderbolt cable.
+# Gracefully unloads amdgpu so the OS won't hang on disconnect.
+#
+# Works from KDE hotkey, physical button (triggerhappy), or command line.
+#
+# Usage: egpu-safe-eject [--force]
+#   --force  Attempt teardown even if GPU has active displays
+#
+# CUSTOMIZE THESE for your GPU:
+#   AMD_GPU_ID — lspci vendor:device for your GPU (lspci -nn | grep VGA)
+
+AMD_GPU_ID="1002:7590"
+
+# Auto-detect the calling user's UID (works when run via sudo or triggerhappy)
+USER_UID=$(id -u "${SUDO_USER:-$USER}" 2>/dev/null || echo 1000)
+
+# notify-send wrapper that works from root context (triggerhappy) and user context
+_notify() {
+    if [ "$(id -u)" = "$USER_UID" ]; then
+        notify-send "$@"
+    else
+        sudo -u "#$USER_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$USER_UID/bus" notify-send "$@"
+    fi
+}
+
+log() { logger -t egpu-safe-eject "$*"; }
+
+# Check if eGPU is even present
+GPU_ADDR=$(lspci -Dd "$AMD_GPU_ID" -n 2>/dev/null | awk '{print $1}')
+if [ -z "$GPU_ADDR" ]; then
+    _notify "eGPU Eject" "No AMD GPU detected — nothing to do." -i dialog-information
+    log "No AMD GPU detected"
+    exit 0
+fi
+
+# Check if any displays are connected through the AMD GPU
+AMD_CARD=""
+for card in /sys/class/drm/card[0-9]*; do
+    if [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x1002" ]; then
+        AMD_CARD=$(basename "$card")
+        break
+    fi
+done
+
+if [ -n "$AMD_CARD" ]; then
+    # Check for active connectors (status=connected)
+    ACTIVE_OUTPUTS=""
+    for conn in /sys/class/drm/${AMD_CARD}-*/status; do
+        if [ "$(cat "$conn" 2>/dev/null)" = "connected" ]; then
+            ACTIVE_OUTPUTS="$ACTIVE_OUTPUTS $(basename "$(dirname "$conn")")"
+        fi
+    done
+
+    if [ -n "$ACTIVE_OUTPUTS" ]; then
+        if [ "$1" != "--force" ]; then
+            _notify "eGPU Eject" "Display(s) active on GPU:$ACTIVE_OUTPUTS\nDisconnect monitors first, or run: egpu-safe-eject --force" -i dialog-warning -u critical
+            log "Aborted: active displays on GPU:$ACTIVE_OUTPUTS"
+            exit 1
+        fi
+    fi
+fi
+
+# Check if amdgpu module is in use by compositor/apps
+if lsmod | grep -q "^amdgpu "; then
+    REFCNT=$(lsmod | awk '/^amdgpu /{print $3}')
+    if [ "$REFCNT" != "0" ] && [ "$1" != "--force" ]; then
+        _notify "eGPU Eject" "amdgpu has $REFCNT users. Close GPU apps or run: egpu-safe-eject --force" -i dialog-warning -u critical
+        log "Aborted: amdgpu has $REFCNT users"
+        exit 1
+    fi
+fi
+
+_notify "eGPU Eject" "Preparing for safe disconnect..." -i dialog-information
+log "Starting eject"
+
+# Run disconnect directly if already root, otherwise sudo
+if [ "$(id -u)" = "0" ]; then
+    /usr/local/bin/egpu-disconnect.sh
+else
+    sudo /usr/local/bin/egpu-disconnect.sh
+fi
+
+# Verify
+GPU_ADDR=$(lspci -Dd "$AMD_GPU_ID" -n 2>/dev/null | awk '{print $1}')
+if [ -z "$GPU_ADDR" ] && ! lsmod | grep -q "^amdgpu "; then
+    _notify "eGPU Eject" "Done — safe to disconnect the Thunderbolt cable." -i dialog-ok
+    log "Eject complete — safe to disconnect"
+else
+    _notify "eGPU Eject" "WARNING: GPU still present or driver still loaded. Disconnecting may hang." -i dialog-warning -u critical
+    log "WARNING: eject incomplete — GPU still present or driver still loaded"
+fi

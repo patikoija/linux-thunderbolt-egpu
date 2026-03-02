@@ -1,0 +1,19 @@
+# eGPU Thunderbolt Dock Management
+#
+# CUSTOMIZE:
+#   ATTR{device_name} — Your dock's Thunderbolt device name.
+#     Find yours: cat /sys/bus/thunderbolt/devices/*/device_name
+#     Example: "TBGAA" for Micro Computer (HK) Tech. Ltd. dock
+#
+#   KERNEL on the remove rule — Your dock's Thunderbolt route.
+#     Find yours: ls /sys/bus/thunderbolt/devices/
+#     The route looks like "0-3" (domain-port). It's stable per TB port.
+#     If you use a different TB port, this value changes.
+
+# When dock appears: re-initialize eGPU (handles boot race + hot-plug)
+ACTION=="add", SUBSYSTEM=="thunderbolt", ATTR{device_name}=="TBGAA", \
+    RUN+="/bin/systemd-run --no-block --unit=egpu-connect /usr/local/bin/egpu-connect.sh"
+
+# When dock disappears: best-effort cleanup to prevent hang
+ACTION=="remove", SUBSYSTEM=="thunderbolt", KERNEL=="0-3", \
+    RUN+="/bin/systemd-run --no-block --unit=egpu-disconnect /usr/local/bin/egpu-disconnect.sh"
